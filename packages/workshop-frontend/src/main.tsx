@@ -12,6 +12,7 @@ import { applyAccentColor, applyStoredThemeMode } from './theme'
 import './styles.css'
 import FrontendErrorBoundary from './FrontendErrorBoundary'
 import { installWorkshopErrorReporting, reportIssue } from './errorReporting'
+import { installImeCompositionGuard } from './imeComposition'
 import { applySiteFavicon, cacheBustSiteLogoUrl } from './siteLogoUtils'
 
 // ---------------------------------------------------------------------------
@@ -115,6 +116,8 @@ export function markConnectionRestored() {
 
 // Current stub. handleBroken() will replace this on disconnect.
 installWorkshopErrorReporting()
+// IMEが変換に使うキー（確定のEnterを含む）をアプリのハンドラへ通さない。
+installImeCompositionGuard()
 let currentStub = startConnection();
 currentStub.onRpcBroken(handleBroken);
 

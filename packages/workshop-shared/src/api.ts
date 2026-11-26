@@ -1184,6 +1184,16 @@ export const SUGGESTED_MODELS: Record<
   Record<string, {name: string, contextWindow: number, outputLimit?: number}>
 > = {
   "cloudflare": {
+    // bitteeer: Kimi K2.7 Code と GLM 5.2 は2026-11-20にWorkers AIで提供終了（410）。上流 f40e88dd3
+    // （#1035）から後継2つだけを先に持ってきた。pi-ai 0.83.0 のカタログに無いので推論なしの汎用設定で
+    // 呼ばれる（上流は pi-ai 1.5.0 へ上げて対応）。本体のpinを上げたらこのコミットは不要になる
+    "@cf/deepseek-ai/deepseek-v4.1-flash-1017": {
+      name: "DeepSeek V4.1 Flash (Workers AI)", contextWindow: 1048576,
+      outputLimit: WORKERS_AI_OUTPUT_LIMIT,
+    },
+    "@cf/zai-org/glm-5.3": {
+      name: "GLM 5.3 (Workers AI)", contextWindow: 1048576, outputLimit: WORKERS_AI_OUTPUT_LIMIT,
+    },
     "@cf/moonshotai/kimi-k2.7-code": {
       name: "Kimi K2.7 Code (Workers AI)", contextWindow: 262144,
       outputLimit: WORKERS_AI_OUTPUT_LIMIT,

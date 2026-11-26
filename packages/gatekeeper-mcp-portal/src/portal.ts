@@ -7,10 +7,11 @@
 // shared via `@gadgets/mcp-shared`. See the README.
 import { RpcStub, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 import { validateRpc, skipRpcValidation } from "capnweb-validate";
-import { createLogger } from "@gadgets/backend-utils/logger";
+import { createLogger } from "@gadgets/observability/logger";
 import {
   matchesResourceUrlPattern,
   stripTrailingSlashes,
+  workerVersionTag,
   type AvatarImage,
   type Gatekeeper,
   type GatekeeperConnectCallback,
@@ -23,7 +24,7 @@ import {
   type SupportedResource,
   type VendorDescription,
 } from "@gadgets/workshop-shared/gatekeeper";
-import { isValidToolName } from "@gadgets/mcp-shared/client";
+import { isValidToolName, type ToolIndex } from "@gadgets/mcp-shared/client";
 import { MAX_TOOLS_PER_SERVER, type ServerTrust } from "@gadgets/mcp-shared/tools";
 import { bindingNameFragment, hostOf } from "@gadgets/mcp-shared/util";
 import type { McpLog, McpLogFields } from "@gadgets/mcp-shared/log";
@@ -34,6 +35,8 @@ import { generateNonce } from "@gadgets/mcp-shared/connect-nonce";
 import { withClient, type ConnectionAccount } from "@gadgets/mcp-shared/connection";
 import { McpSessionBase } from "@gadgets/mcp-shared/session";
 import { McpFacetBase } from "@gadgets/mcp-shared/facet";
+import { asVerifier, observerAccessVerifier } from "@gadgets/gatekeeper-kit/observers";
+import { formatSubresourceId, parseSubresourceId } from "@gadgets/gatekeeper-kit/subresource-ids";
 import {
   looksLikePortal,
   parsePortalServers,
@@ -52,9 +55,9 @@ import {
 } from "@gadgets/mcp-shared/scope";
 import {
   errorPageHtml,
+  connectHandoffPageHtml,
   htmlResponse,
   INVALID_LINK_HTML,
-  SELF_CLOSING_HTML,
 } from "@gadgets/mcp-shared/html";
 import { handleMcpHttpRequest } from "@gadgets/mcp-shared/http";
 import {
@@ -63,6 +66,7 @@ import {
   type McpGatekeeperUserProps,
 } from "@gadgets/mcp-shared/user";
 import {
+  isPortalServerHidden,
   portalAuthRequiresReconnect,
   portalCatalogValidationMode,
   portalResource,
@@ -70,6 +74,7 @@ import {
   portalTokenFor,
   portalTrust,
   readPortalConfig,
+  requirePortalServerVisible,
   requirePortalServerScope,
   isPortalToolGrantable,
   toolGrantOptions,
@@ -136,6 +141,89 @@ async function tryListPortalServers(
   }
 }
 
+/**
+ * Validates one portal-scoped resource URL, returning the scope it grants together with the upstream
+ * server that scope names, when the portal reported one. Throws if the scope is not grantable.
+ *
+ * The fragment records how much of the portal this binding may call; see `scope.ts`. A grant that
+ * names no upstream server would reach every system behind the portal, so it is refused here rather
+ * than only in the form that normally builds these URLs.
+ *
+ * The server-list result is advisory metadata, so failing to obtain it is not fatal on its own. But
+ * the endpoint still has to prove it implements the portal capability before a portal-scoped binding
+ * can be minted, which is what the `findTool` probe below establishes.
+ *
+ * Each mode then fetches only the names validation still needs. Named grants prove each selected
+ * name. A reported server needs no catalog scan; an unreported server needs one prefixed tool as
+ * fallback evidence.
+ */
+async function validatePortalScope(
+  env: Env,
+  account: DurableObjectStub<McpAccount>,
+  endpoint: string,
+  requested: URL,
+): Promise<{ scope: ToolScope & { serverId: string }; upstream: PortalServer | undefined }> {
+  const scope = parseToolScope(requested);
+  requirePortalServerScope(scope);
+  requirePortalServerVisible(env, scope.serverId);
+
+  const listing = await tryListPortalServers(env, account, endpoint);
+  if (listing === null) {
+    const portalTool = await withClient(env, account, endpoint,
+      client => client.findTool(PORTAL_LIST_SERVERS_TOOL));
+    if (!portalTool) {
+      throw new Error("The configured MCP endpoint does not expose the portal server-list tool.");
+    }
+  }
+
+  const servers = listing?.servers ?? [];
+  const requestedTools = new Set(scope.tools ?? []);
+  let catalog: ToolIndex;
+  switch (portalCatalogValidationMode(scope, servers)) {
+    case "named-tools":
+      catalog = await withClient(env, account, endpoint,
+        client => client.listMatchingToolIndex(
+          requestedTools.size,
+          tool => requestedTools.has(tool.name),
+        ));
+      break;
+    case "reported-server":
+      catalog = { tools: [], truncated: false };
+      break;
+    case "server-evidence":
+      catalog = await withClient(env, account, endpoint,
+        client => client.listMatchingToolIndex(
+          1,
+          tool => isPortalToolGrantable(tool.name, scope.serverId),
+        ));
+      break;
+  }
+  return { scope, upstream: validateToolScopeAgainstCatalog(scope, catalog, servers) };
+}
+
+/**
+ * The servers behind the portal, for the configurator's picker. Returns an empty list when the
+ * endpoint is not a portal at all, but throws when it is one whose server list could not be read
+ * completely: an incomplete picker would silently hide servers the user is entitled to grant.
+ */
+async function listAvailablePortalServers(
+  env: Env,
+  account: DurableObjectStub<McpAccount>,
+  endpoint: string,
+): Promise<PortalServer[]> {
+  const reported = await tryListPortalServers(env, account, endpoint);
+  if (reported?.complete) return reported.servers;
+
+  const index = await withClient(env, account, endpoint,
+    client => client.listToolIndex(MAX_PORTAL_TOOL_INDEX));
+  if (!looksLikePortal(
+    index.tools, { truncated: index.truncated, cap: MAX_PORTAL_TOOL_INDEX })) return [];
+  if (index.truncated) {
+    throw new Error("Could not retrieve the portal's complete server list. Try again.");
+  }
+  return reconcilePortalServers(reported?.servers ?? [], index.tools);
+}
+
 // HTTP handler. There is no page asking which server to connect, since the endpoint is configured,
 // so the only browser round trip is the portal's own authorization.
 
@@ -179,7 +267,7 @@ async function continueConnect(
 
   if (outcome.kind === "invalid") return htmlResponse(INVALID_LINK_HTML, 400);
   if (outcome.kind === "redirect") return Response.redirect(outcome.url, 302);
-  return htmlResponse(SELF_CLOSING_HTML);
+  return htmlResponse(connectHandoffPageHtml(outcome.handoff));
 }
 
 // ---------------------------------------------------------------------------
@@ -201,6 +289,10 @@ export class GatekeeperVendor extends WorkerEntrypoint<Env> implements Gatekeepe
         "Use the MCP servers this organization has approved, through its MCP server portal. Reads " +
         "happen straight away. Anything that writes waits for your approval.",
     };
+  }
+
+  async versionTag(): Promise<string | undefined> {
+    return workerVersionTag(this.env);
   }
 
   async connectAccount(
@@ -326,46 +418,9 @@ export class GatekeeperUserImpl
       throw new Error(`"${url}" does not match this connection's resource type.`);
     }
 
-    // The fragment records how much of the portal this binding may call; see `scope.ts`. A grant
-    // that names no upstream server would reach every system behind the portal, so it is refused
-    // here rather than only in the form that normally builds these URLs.
-    const scope = parseToolScope(requested);
-    requirePortalServerScope(scope);
     const account = this.#account();
-    const listedServers = await tryListPortalServers(this.env, account, server.endpoint);
-    if (listedServers === null) {
-      // The server-list result is advisory metadata, but the endpoint still has to prove it implements
-      // the portal capability before a portal-scoped binding can be minted.
-      const portalTool = await withClient(this.env, account, server.endpoint,
-        client => client.findTool(PORTAL_LIST_SERVERS_TOOL));
-      if (!portalTool) {
-        throw new Error("The configured MCP endpoint does not expose the portal server-list tool.");
-      }
-    }
-    const portalServers = listedServers?.servers ?? [];
-
-    // Fetch only the names validation still needs. Named grants prove each selected name. A reported
-    // server needs no catalog scan; an unreported server needs one prefixed tool as fallback evidence.
-    const requestedTools = new Set(scope.tools ?? []);
-    const validationMode = portalCatalogValidationMode(scope, portalServers);
-    const catalog = validationMode === "named-tools"
-      ? await withClient(this.env, account, server.endpoint,
-        client => client.listMatchingToolIndex(
-          requestedTools.size,
-          tool => requestedTools.has(tool.name),
-        ))
-      : validationMode === "reported-server"
-      ? { tools: [], truncated: false }
-      : await withClient(this.env, account, server.endpoint,
-        client => client.listMatchingToolIndex(
-          1,
-          tool => isPortalToolGrantable(tool.name, scope.serverId),
-        ));
-    const upstream = validateToolScopeAgainstCatalog(
-      scope,
-      catalog,
-      portalServers,
-    );
+    const { scope, upstream } = await validatePortalScope(
+      this.env, account, server.endpoint, requested);
 
     const props: McpGatekeeperImplProps = {
       accountObjectId: this.ctx.props.accountObjectId,
@@ -387,21 +442,28 @@ export class GatekeeperUserImpl
 
   @skipRpcValidation()
   async getVerifier(): Promise<Fetcher<GatekeeperUserVerifier>> {
-    return this.ctx.exports.McpPortalVerifier({});
+    const props: McpPortalVerifierProps = { accountObjectId: this.ctx.props.accountObjectId };
+    return this.ctx.exports.McpPortalVerifier({ props });
   }
 }
 
 // ---------------------------------------------------------------------------
 // Verifier
 
-// Required by the `GatekeeperUser` contract but never interrogated, since `addObserver` refuses
-// everyone.
+/** The connected portal account a verifier stands for. */
+type McpPortalVerifierProps = { accountObjectId: string };
+
+// Stands for one connected portal account. A collaborator is admitted only through the account a
+// binding reads with, so the one thing a verifier answers is which account it is.
 @validateRpc()
 export class McpPortalVerifier
-  extends WorkerEntrypoint<Env>
+  extends WorkerEntrypoint<Env, McpPortalVerifierProps>
   implements GatekeeperUserVerifier
 {
-  verify(): void {}
+  /** The `McpAccount` this verifier was minted for. */
+  getAccountObjectId(): string {
+    return this.ctx.props.accountObjectId;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -431,17 +493,7 @@ class McpServerConfiguratorUI extends RpcTarget implements McpServerConfigurator
   #portalServers(): Promise<PortalServer[]> {
     return this.#portalServersPromise ??= (async () => {
       const server = await this.#server();
-      const reported = await tryListPortalServers(this.#env, this.#account, server.endpoint);
-      if (reported?.complete) return reported.servers;
-
-      const index = await withClient(this.#env, this.#account, server.endpoint,
-        client => client.listToolIndex(MAX_PORTAL_TOOL_INDEX));
-      if (!looksLikePortal(
-        index.tools, { truncated: index.truncated, cap: MAX_PORTAL_TOOL_INDEX })) return [];
-      if (index.truncated) {
-        throw new Error("Could not retrieve the portal's complete server list. Try again.");
-      }
-      return reconcilePortalServers(reported?.servers ?? [], index.tools);
+      return listAvailablePortalServers(this.#env, this.#account, server.endpoint);
     })();
   }
 
@@ -449,19 +501,21 @@ class McpServerConfiguratorUI extends RpcTarget implements McpServerConfigurator
   // endpoint that does not implement the portal contract or currently fronts nothing; either case
   // leaves the form unsubmittable.
   async listServerOptions(): Promise<ConfiguratorUIOption[]> {
-    return (await this.#portalServers()).map(upstream => ({
-      value: upstream.id,
-      title: upstream.name,
-      // A server can be configured but switched off for this session, making a grant onto it valid
-      // but presently empty, which the person choosing should see.
-      meta: upstream.enabled ? undefined : "disabled in portal",
-    }));
+    return (await this.#portalServers())
+      .filter(upstream => !isPortalServerHidden(this.#env, upstream.id))
+      .map(upstream => ({
+        value: upstream.id,
+        title: upstream.name,
+        // A server can be configured but switched off for this session, making a grant onto it valid
+        // but presently empty, which the person choosing should see.
+        meta: upstream.enabled ? undefined : "disabled in portal",
+      }));
   }
 
   // Tools the grant may cover within one portal upstream server. The survey is checked before the
   // detailed catalog is fetched, and `toolGrantOptions` decides what each source says.
   async listToolOptions(serverId: string): Promise<ConfiguratorUIOption[]> {
-    if (!isValidToolName(serverId)) return [];
+    if (!isValidToolName(serverId) || isPortalServerHidden(this.#env, serverId)) return [];
     if (!(await this.#portalServers()).some(server => server.id === serverId)) return [];
     const server = await this.#server();
     const tools = await withClient(this.#env, this.#account, server.endpoint,
@@ -486,6 +540,8 @@ class McpServerConfiguratorUI extends RpcTarget implements McpServerConfigurator
 type McpGatekeeperImplProps = {
   accountObjectId: string;
   endpoint: string;
+  // The connected portal's own id (the account's `serverId`). The upstream server is
+  // `scope.serverId`.
   serverId: string;
   serverName: string;
   // Optional for facets minted before catalog-backed validation persisted the upstream display name.
@@ -493,6 +549,10 @@ type McpGatekeeperImplProps = {
   // How much of one upstream server this binding may call.
   scope: ToolScope & { serverId: string };
 };
+
+// The one kind of subresource this connector reports: `server/<upstreamServerId>`, the upstream
+// server a binding's grant names. No namespace, since the connector exposes one product.
+const SERVER_SUBRESOURCE = "server";
 
 export class McpGatekeeperImpl
   extends McpFacetBase<Env, McpGatekeeperImplProps, McpSessionImpl> {
@@ -520,6 +580,10 @@ export class McpGatekeeperImpl
 
   protected get observerName(): string {
     return this.#scopeLabel();
+  }
+
+  protected override get observerOpeners(): string {
+    return "its owner and by whoever added this connection";
   }
 
   // How this binding's breadth reads to a human, for approval prompts and the bindings list.
@@ -591,6 +655,68 @@ export class McpGatekeeperImpl
    */
   get serverName(): string {
     return this.#scopeLabel();
+  }
+
+  /**
+   * Every read through this binding depends on the one upstream server its grant names, so each
+   * reports `server/<upstreamServerId>`. Taken from `scope.serverId`, which every portal binding
+   * has persisted since portal grants existed, never from the portal's own `serverId`. It names no
+   * endpoint, account or tool: the Workshop records and checks subresources per connection, each
+   * connection's facet is pinned to one endpoint by its props, and the tool scope keeps
+   * constraining what the binding can call.
+   */
+  get observationSubresources(): string[] {
+    return [formatSubresourceId({
+      fragments: [{ name: SERVER_SUBRESOURCE, id: this.ctx.props.scope.serverId }],
+    })];
+  }
+
+  /**
+   * Admits only the account this binding reads with: every read through it, before and since reads
+   * reported subresources, was made with that account's credentials, so its holder sees nothing
+   * new. Anyone else is refused, another account of the same person or portal user included, since
+   * reaching an upstream server is not evidence of being allowed to see a particular tool result
+   * read on someone else's credentials.
+   */
+  override async addObserver(id: string, user: Fetcher<GatekeeperUserVerifier>): Promise<void> {
+    if (await this.#isBindingAccount(asVerifier(user))) return;
+    return super.addObserver(id, user);
+  }
+
+  /**
+   * The same rule as `addObserver` for a valid `server/<upstreamServerId>`: only observers whose
+   * verifier stands for this binding's account are allowed. Any other ID, another server's
+   * included, fails the whole call, which denies everyone in it, rather than reading as
+   * unrestricted.
+   */
+  async verifyObserverAccess(
+    observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+    subresources: string[],
+  ): Promise<{ allowedObserverIds: string[] }> {
+    for (const id of subresources) {
+      const { namespace, fragments: [server, ...rest] } = parseSubresourceId(id);
+      if (namespace !== undefined || rest.length > 0 || server?.name !== SERVER_SUBRESOURCE) {
+        throw new Error("Not an MCP Server Portals subresource ID.");
+      }
+      if (server.id !== this.ctx.props.scope.serverId) {
+        throw new Error("This subresource ID names a different portal server than this binding.");
+      }
+    }
+    return this.#verifyAccess(observers, subresources);
+  }
+
+  // Every ID that reached it names this binding's server, so an observer's answer is the same for
+  // each: whether their verifier stands for the binding's account.
+  readonly #verifyAccess = observerAccessVerifier({
+    hasCollectionAccess: async (verifier: Fetcher<McpPortalVerifier>, subresources) => {
+      const admitted = await this.#isBindingAccount(verifier);
+      return subresources.map(() => admitted);
+    },
+  });
+
+  // Whether `verifier` stands for the account this binding reads with.
+  async #isBindingAccount(verifier: Fetcher<McpPortalVerifier>): Promise<boolean> {
+    return await verifier.getAccountObjectId() === this.ctx.props.accountObjectId;
   }
 }
 

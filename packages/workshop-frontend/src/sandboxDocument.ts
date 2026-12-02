@@ -23,4 +23,4 @@ export const CAPNWEB_MODULE_URL =
  * WebAssembly.
  */
 export const SANDBOX_HEAD = `<meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src 'none'; script-src data: 'unsafe-inline' 'wasm-unsafe-eval'; style-src data: 'unsafe-inline'; img-src data:; media-src data:; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none';">`
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src 'none'; script-src data: 'unsafe-inline' 'wasm-unsafe-eval'; style-src data: 'unsafe-inline'; img-src data: https:; media-src data:; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none';">`
